@@ -7,21 +7,22 @@ from loom.core.workflow import Workflow
 from loom.database import Database
 from loom.decorators.activity import activity
 from loom.decorators.workflow import step, workflow
+from loom.schemas.state import Input, State
 
 
 # Test activity
 @activity(name="test_activity", retry_count=3)
-async def test_activity(value: int) -> int:
+async def double_value_activity(value: int) -> int:
     """Test activity that doubles a value."""
     return value * 2
 
 
 # Test workflow
-class IntegrationInput(dict):
+class IntegrationInput(Input):
     initial_value: int
 
 
-class IntegrationState(dict):
+class IntegrationState(State):
     result: int
 
 
@@ -32,7 +33,7 @@ class IntegrationWorkflow(Workflow[IntegrationInput, IntegrationState]):
         self, ctx: WorkflowContext[IntegrationInput, IntegrationState]
     ):
         # Call activity
-        result = await ctx.activity(test_activity, ctx.input["initial_value"])
+        result = await ctx.activity(double_value_activity, ctx.input["initial_value"])
         await ctx.state.set("result", result)
         ctx.logger.info(f"Processing complete: {result}")
 

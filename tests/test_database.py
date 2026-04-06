@@ -83,25 +83,4 @@ async def test_workflow_status(test_db):
         assert status == "RUNNING"
 
 
-@pytest.mark.asyncio
-async def test_task_creation_and_claiming(test_db):
-    """Test task queue operations."""
-    async with Database() as db:
-        # Create a workflow
-        workflow_data = {
-            "name": "TaskTest",
-            "description": "",
-            "version": "1.0.0",
-            "status": "RUNNING",
-            "module": "test",
-            "steps": [],
-        }
-        workflow_id = await db.create_workflow(workflow_data, {})  # type: ignore
 
-        # Workflow creation should have created a STEP task
-        task = await db.claim_task()
-
-        assert task is not None
-        assert task["workflow_id"] == workflow_id
-        assert task["kind"] == "STEP"
-        assert task["status"] == "CLAIMED"

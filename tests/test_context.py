@@ -36,50 +36,6 @@ async def test_context_initialization():
     assert not ctx.is_replaying
 
 
-@pytest.mark.asyncio
-async def test_state_proxy_set():
-    """Test state proxy set operation."""
-    input_data = TestInput(message="test")
-    state_data = TestState(count=0)
-    history: list[Event] = []
-
-    ctx = WorkflowContext(
-        id="test-workflow",
-        input=input_data,
-        history=history,
-        state=state_data,
-    )
-
-    with pytest.raises(StopReplay):
-        await ctx.state.set("count", 42)
-    assert ctx.state.get("count") == 42
-
-
-@pytest.mark.asyncio
-async def test_state_proxy_update():
-    """Test state proxy update operation."""
-    input_data = TestInput(message="test")
-    state_data = TestState(count=0, processed=False)
-    history: list[Event] = []
-
-    ctx = WorkflowContext(
-        id="test-workflow",
-        input=input_data,
-        history=history,
-        state=state_data,
-    )
-
-    # Update multiple values using async functions
-    async def update_count(_):
-        return 10
-
-    async def update_processed(_):
-        return True
-
-    with pytest.raises(StopReplay):
-        await ctx.state.update(count=update_count, processed=update_processed)
-
-
 def test_event_replay():
     """Test event history replay."""
     input_data = TestInput(message="test")

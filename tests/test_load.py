@@ -9,6 +9,7 @@ Run with: pytest tests/test_load.py -v -s
 """
 
 import asyncio
+import random
 import time
 from collections import defaultdict
 from dataclasses import dataclass
@@ -22,6 +23,7 @@ from loom.core.workflow import Workflow
 from loom.database import Database
 from loom.decorators.activity import activity
 from loom.decorators.workflow import step, workflow
+from loom.schemas.state import Input, State
 
 # === Test Fixtures ===
 
@@ -63,8 +65,8 @@ class LoadTestMetrics:
 
 @activity(name="load_test_activity", retry_count=2, timeout_seconds=5)
 async def load_test_activity(value: int) -> int:
-    """Simulate a fast activity for load testing."""
-    await asyncio.sleep(0.01)  # Minimal work
+    """Simulate a realistic activity with random latency."""
+    await asyncio.sleep(random.uniform(0.01, 0.15))  # Random work duration
     return value + 1
 
 
@@ -96,18 +98,19 @@ _flaky_attempts = defaultdict(int)
 
 @activity(name="flaky_activity", retry_count=3, timeout_seconds=5)
 async def flaky_activity(value: int) -> int:
-    """Activity that fails twice, then succeeds."""
+    """Activity that fails twice with random delay, then succeeds."""
+    await asyncio.sleep(random.uniform(0.01, 0.1))  # Random latency
     _flaky_attempts[value] += 1
     if _flaky_attempts[value] < 3:
         raise Exception(f"Attempt {_flaky_attempts[value]} failed")
     return value + 100
 
 
-class FlakyInput(dict):
+class FlakyInput(Input):
     value: int
 
 
-class FlakyState(dict):
+class FlakyState(State):
     result: int
 
 
@@ -212,7 +215,7 @@ async def test_concurrent_workflow_creation(test_db):
 
     Verifies FIX 1: Consolidated writes in create_workflow()
     """
-    num_workflows = 50
+    num_workflows = 500
     metrics = LoadTestMetrics()
 
     start_time = time.time()
@@ -252,9 +255,9 @@ async def test_concurrent_task_claiming(test_db):
     Verifies FIX 2: BEGIN IMMEDIATE in claim_task()
     Verifies FIX 3: Polling jitter (indirectly via run_once)
     """
-    num_workflows = 20
-    num_workers = 8
-    worker_duration = 5.0
+    num_workflows = 200
+    num_workers = 80
+    worker_duration = 50.0
 
     metrics = LoadTestMetrics()
 
@@ -280,7 +283,7 @@ async def test_concurrent_task_claiming(test_db):
 
     # Wait for workflows to complete
     print("Waiting for workflows to complete...")
-    statuses = await wait_for_completions(workflow_ids, timeout=15.0)
+    statuses = await wait_for_completions(workflow_ids, timeout=120.0)
 
     # Count outcomes
     for status in statuses.values():
@@ -319,9 +322,9 @@ async def test_high_contention_scenario(test_db):
 
     This creates maximum database lock contention to verify all fixes.
     """
-    num_workflows = 5
-    num_workers = 16  # More workers than workflows
-    worker_duration = 3.0
+    num_workflows = 50
+    num_workers = 160  # More workers than workflows
+    worker_duration = 30.0
 
     metrics = LoadTestMetrics()
 
@@ -342,7 +345,7 @@ async def test_high_contention_scenario(test_db):
     metrics.total_duration = time.time() - start_time
 
     # Wait for completion
-    statuses = await wait_for_completions(workflow_ids, timeout=10.0)
+    statuses = await wait_for_completions(workflow_ids, timeout=60.0)
 
     for status in statuses.values():
         if status == "COMPLETED":
@@ -367,7 +370,7 @@ async def test_workflow_state_transitions_concurrent(test_db):
 
     Verifies FIX 1: Consolidated writes in workflow_failed/complete/cancel
     """
-    num_workflows = 30
+    num_workflows = 300
     metrics = LoadTestMetrics()
 
     # Create workflows
@@ -418,7 +421,7 @@ async def test_activity_retry_with_concurrent_workers(test_db):
     _flaky_attempts.clear()
 
     # Create workflows
-    num_workflows = 10
+    num_workflows = 100
     workflow_ids = []
 
     for i in range(num_workflows):
@@ -428,11 +431,11 @@ async def test_activity_retry_with_concurrent_workers(test_db):
 
     # Run workers
     metrics = LoadTestMetrics()
-    worker_tasks = [worker_task(i, 12.0, metrics) for i in range(4)]
+    worker_tasks = [worker_task(i, 120.0, metrics) for i in range(40)]
     await asyncio.gather(*worker_tasks)
 
     # Check results
-    statuses = await wait_for_completions(workflow_ids, timeout=10.0)
+    statuses = await wait_for_completions(workflow_ids, timeout=60.0)
 
     completed = sum(1 for s in statuses.values() if s == "COMPLETED")
     failed = sum(1 for s in statuses.values() if s == "FAILED")

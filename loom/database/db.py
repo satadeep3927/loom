@@ -1,6 +1,8 @@
+import asyncio
 import contextlib
 import json
 import os
+import random
 from datetime import datetime, timezone
 from typing import Any, Dict, Iterable, List
 from uuid import uuid4
@@ -48,13 +50,33 @@ class Database(DatabaseBackend[InputT, StateT]):
         async def _ctx():
             async with aiosqlite.connect(DATABASE) as conn:
                 conn.row_factory = aiosqlite.Row
-                await conn.execute("PRAGMA busy_timeout = 5000")
+                await conn.execute("PRAGMA busy_timeout = 30000")
                 await conn.execute("PRAGMA journal_mode = WAL")
                 await conn.execute("PRAGMA synchronous = NORMAL")
                 await conn.execute("PRAGMA foreign_keys = ON")
                 yield conn
 
         return _ctx()
+
+    async def _retry(self, fn, max_retries=5):
+        """Retry a database operation with exponential backoff on lock errors.
+
+        Args:
+            fn: Async callable that performs the database operation
+            max_retries: Maximum number of retry attempts
+
+        Returns:
+            The return value of fn()
+        """
+        for attempt in range(max_retries + 1):
+            try:
+                return await fn()
+            except Exception as e:
+                if "database is locked" in str(e).lower() and attempt < max_retries:
+                    wait = (0.1 * (2 ** attempt)) + random.uniform(0, 0.05)
+                    await asyncio.sleep(wait)
+                    continue
+                raise
 
     async def _init_db(self) -> None:
         """Initialize the database by creating directories and running migrations.
@@ -111,9 +133,13 @@ class Database(DatabaseBackend[InputT, StateT]):
             sql: The SQL statement string
             params: Statement parameters as a tuple
         """
-        async with self._connect() as conn:
-            await conn.execute(sql, params)
-            await conn.commit()
+
+        async def _do():
+            async with self._connect() as conn:
+                await conn.execute(sql, params)
+                await conn.commit()
+
+        await self._retry(_do)
 
     async def get_workflow_events(self, workflow_id: str) -> List[Event]:
         """Retrieve all events for a specific workflow in chronological order.
@@ -223,19 +249,34 @@ class Database(DatabaseBackend[InputT, StateT]):
         """
         task_id = self._create_id()
 
-        workflow = await self.get_workflow_info(workflow_id)
+        # Execute read + write in a single connection/transaction
+        async def _do():
+            async with self._connect() as conn:
+                # Get workflow name inline
+                cursor = await conn.execute(
+                    """
+                    SELECT name FROM workflows WHERE id = ?
+                    """,
+                    (workflow_id,),
+                )
+                row = await cursor.fetchone()
+                if not row:
+                    raise WorkflowNotFoundError(
+                        f"Workflow with ID {workflow_id} not found."
+                    )
 
-        # Schedule first step
-        task_sql = """
-            INSERT INTO tasks (id, workflow_id, kind, target, run_at, status)
-            VALUES (?, ?, 'STEP', ?, CURRENT_TIMESTAMP, 'PENDING')
-        """
-        task_params = (
-            task_id,
-            workflow_id,
-            workflow["name"],
-        )
-        await self.execute(task_sql, task_params)
+                # Schedule first step
+                await conn.execute(
+                    """
+                    INSERT INTO tasks (id, workflow_id, kind, target, run_at, status)
+                    VALUES (?, ?, 'STEP', ?, CURRENT_TIMESTAMP, 'PENDING')
+                    """,
+                    (task_id, workflow_id, row["name"]),
+                )
+
+                await conn.commit()
+
+        await self._retry(_do)
 
     async def create_workflow(self, workflow: WorkflowInput, input: InputT) -> str:
         """Create a new workflow instance with initial state.
@@ -290,11 +331,14 @@ class Database(DatabaseBackend[InputT, StateT]):
         )
 
         # Execute all three statements in a single connection/transaction
-        async with self._connect() as conn:
-            await conn.execute(workflow_sql, workflow_params)
-            await conn.execute(event_sql, event_params)
-            await conn.execute(task_sql, task_params)
-            await conn.commit()
+        async def _do():
+            async with self._connect() as conn:
+                await conn.execute(workflow_sql, workflow_params)
+                await conn.execute(event_sql, event_params)
+                await conn.execute(task_sql, task_params)
+                await conn.commit()
+
+        await self._retry(_do)
 
         return workflow_id
 
@@ -333,38 +377,49 @@ class Database(DatabaseBackend[InputT, StateT]):
             WorkflowNotFoundError: If the workflow doesn't exist
             RuntimeError: If the workflow is not in RUNNING state
         """
-        # Verify workflow exists and is running
-        row = await self.fetchone(
-            """
-            SELECT id, status
-            FROM workflows
-            WHERE id = ?
-            """,
-            (workflow_id,),
-        )
-
-        if not row:
-            raise WorkflowNotFoundError(f"Workflow with ID {workflow_id} not found.")
-
-        if row["status"] != "RUNNING":
-            raise RuntimeError(
-                f"Cannot signal workflow with ID {workflow_id} because it is not running."
-            )
-
-        # Create signal event
+        # Create signal event payload
         signal_payload = {
             "name": name,
             "payload": payload,
             "sent_at": datetime.now(timezone.utc).isoformat(),
         }
 
-        await self.execute(
-            """
-            INSERT INTO events (workflow_id, type, payload)
-            VALUES (?, 'SIGNAL_RECEIVED', ?)
-            """,
-            (workflow_id, json.dumps(signal_payload)),
-        )
+        # Verify and write in a single connection/transaction
+        async def _do():
+            async with self._connect() as conn:
+                # Verify workflow exists and is running
+                cursor = await conn.execute(
+                    """
+                    SELECT id, status
+                    FROM workflows
+                    WHERE id = ?
+                    """,
+                    (workflow_id,),
+                )
+                row = await cursor.fetchone()
+
+                if not row:
+                    raise WorkflowNotFoundError(
+                        f"Workflow with ID {workflow_id} not found."
+                    )
+
+                if row["status"] != "RUNNING":
+                    raise RuntimeError(
+                        f"Cannot signal workflow with ID {workflow_id} because it is not running."
+                    )
+
+                # Create signal event
+                await conn.execute(
+                    """
+                    INSERT INTO events (workflow_id, type, payload)
+                    VALUES (?, 'SIGNAL_RECEIVED', ?)
+                    """,
+                    (workflow_id, json.dumps(signal_payload)),
+                )
+
+                await conn.commit()
+
+        await self._retry(_do)
 
     async def workflow_failed(
         self,
@@ -405,40 +460,43 @@ class Database(DatabaseBackend[InputT, StateT]):
             payload["task_kind"] = task_kind
 
         # Execute all three statements in a single connection/transaction
-        async with self._connect() as conn:
-            # Create failure event
-            await conn.execute(
-                """
-                INSERT INTO events (workflow_id, type, payload)
-                VALUES (?, 'WORKFLOW_FAILED', ?)
-                """,
-                (workflow_id, json.dumps(payload)),
-            )
+        async def _do():
+            async with self._connect() as conn:
+                # Create failure event
+                await conn.execute(
+                    """
+                    INSERT INTO events (workflow_id, type, payload)
+                    VALUES (?, 'WORKFLOW_FAILED', ?)
+                    """,
+                    (workflow_id, json.dumps(payload)),
+                )
 
-            # Update workflow status
-            await conn.execute(
-                """
-                UPDATE workflows
-                SET status = 'FAILED',
-                    updated_at = CURRENT_TIMESTAMP
-                WHERE id = ?
-                """,
-                (workflow_id,),
-            )
+                # Update workflow status
+                await conn.execute(
+                    """
+                    UPDATE workflows
+                    SET status = 'FAILED',
+                        updated_at = CURRENT_TIMESTAMP
+                    WHERE id = ?
+                    """,
+                    (workflow_id,),
+                )
 
-            # Cancel all pending tasks
-            await conn.execute(
-                """
-                UPDATE tasks
-                SET status = 'FAILED',
-                    last_error = 'workflow failed'
-                WHERE workflow_id = ?
-                  AND status = 'PENDING'
-                """,
-                (workflow_id,),
-            )
+                # Cancel all pending tasks
+                await conn.execute(
+                    """
+                    UPDATE tasks
+                    SET status = 'FAILED',
+                        last_error = 'workflow failed'
+                    WHERE workflow_id = ?
+                      AND status = 'PENDING'
+                    """,
+                    (workflow_id,),
+                )
 
-            await conn.commit()
+                await conn.commit()
+
+        await self._retry(_do)
 
     async def complete_workflow(self, workflow_id: str) -> None:
         """Mark a workflow as successfully completed.
@@ -460,46 +518,49 @@ class Database(DatabaseBackend[InputT, StateT]):
             return
 
         # Execute all three statements in a single connection/transaction
-        async with self._connect() as conn:
-            # Create completion event
-            await conn.execute(
-                """
-                INSERT INTO events (workflow_id, type, payload)
-                VALUES (?, 'WORKFLOW_COMPLETED', ?)
-                """,
-                (
-                    workflow_id,
-                    json.dumps(
-                        {"completed_at": datetime.now(timezone.utc).isoformat()}
+        async def _do():
+            async with self._connect() as conn:
+                # Create completion event
+                await conn.execute(
+                    """
+                    INSERT INTO events (workflow_id, type, payload)
+                    VALUES (?, 'WORKFLOW_COMPLETED', ?)
+                    """,
+                    (
+                        workflow_id,
+                        json.dumps(
+                            {"completed_at": datetime.now(timezone.utc).isoformat()}
+                        ),
                     ),
-                ),
-            )
+                )
 
-            # Update workflow status
-            await conn.execute(
-                """
-                UPDATE workflows
-                SET status = 'COMPLETED',
-                    updated_at = CURRENT_TIMESTAMP
-                WHERE id = ?
-                """,
-                (workflow_id,),
-            )
+                # Update workflow status
+                await conn.execute(
+                    """
+                    UPDATE workflows
+                    SET status = 'COMPLETED',
+                        updated_at = CURRENT_TIMESTAMP
+                    WHERE id = ?
+                    """,
+                    (workflow_id,),
+                )
 
-            # Complete any running step tasks
-            await conn.execute(
-                """
-                UPDATE tasks
-                SET status = 'COMPLETED',
-                    updated_at = CURRENT_TIMESTAMP
-                WHERE workflow_id = ?
-                  AND kind = 'STEP'
-                  AND status = 'RUNNING'
-                """,
-                (workflow_id,),
-            )
+                # Complete any running step tasks
+                await conn.execute(
+                    """
+                    UPDATE tasks
+                    SET status = 'COMPLETED',
+                        updated_at = CURRENT_TIMESTAMP
+                    WHERE workflow_id = ?
+                      AND kind = 'STEP'
+                      AND status = 'RUNNING'
+                    """,
+                    (workflow_id,),
+                )
 
-            await conn.commit()
+                await conn.commit()
+
+        await self._retry(_do)
 
     async def cancel_workflow(
         self, workflow_id: str, reason: str | None = None
@@ -541,39 +602,42 @@ class Database(DatabaseBackend[InputT, StateT]):
         }
 
         # Execute all three statements in a single connection/transaction
-        async with self._connect() as conn:
-            # Create cancellation event
-            await conn.execute(
-                """
-                INSERT INTO events (workflow_id, type, payload)
-                VALUES (?, 'WORKFLOW_CANCELLED', ?)
-                """,
-                (workflow_id, json.dumps(payload)),
-            )
+        async def _do():
+            async with self._connect() as conn:
+                # Create cancellation event
+                await conn.execute(
+                    """
+                    INSERT INTO events (workflow_id, type, payload)
+                    VALUES (?, 'WORKFLOW_CANCELLED', ?)
+                    """,
+                    (workflow_id, json.dumps(payload)),
+                )
 
-            # Update workflow status
-            await conn.execute(
-                """
-                UPDATE workflows
-                SET status = 'CANCELLED'
-                WHERE id = ?
-                """,
-                (workflow_id,),
-            )
+                # Update workflow status
+                await conn.execute(
+                    """
+                    UPDATE workflows
+                    SET status = 'CANCELLED'
+                    WHERE id = ?
+                    """,
+                    (workflow_id,),
+                )
 
-            # Fail all pending tasks
-            await conn.execute(
-                """
-                UPDATE tasks
-                SET status = 'FAILED',
-                    last_error = 'workflow cancelled'
-                WHERE workflow_id = ?
-                  AND status = 'PENDING'
-                """,
-                (workflow_id,),
-            )
+                # Fail all pending tasks
+                await conn.execute(
+                    """
+                    UPDATE tasks
+                    SET status = 'FAILED',
+                        last_error = 'workflow cancelled'
+                    WHERE workflow_id = ?
+                      AND status = 'PENDING'
+                    """,
+                    (workflow_id,),
+                )
 
-            await conn.commit()
+                await conn.commit()
+
+        await self._retry(_do)
 
     # === Task Management Methods ===
 
@@ -642,26 +706,30 @@ class Database(DatabaseBackend[InputT, StateT]):
         Returns:
             Task object if a task was claimed, None if no tasks available
         """
-        async with self._connect() as conn:
-            await conn.execute("BEGIN IMMEDIATE")
-            cursor = await conn.execute("""
-                UPDATE tasks
-                    SET status = 'RUNNING',
-                        attempts = attempts + 1,
-                        updated_at = CURRENT_TIMESTAMP
-                    WHERE id = (
-                        SELECT id
-                        FROM tasks
-                        WHERE status = 'PENDING'
-                        AND run_at <= CURRENT_TIMESTAMP
-                        ORDER BY run_at ASC, created_at ASC
-                        LIMIT 1
-                    )
-                    RETURNING *;
-                """)
-            row = await cursor.fetchone()
-            await conn.commit()
-            return Task(**row) if row else None  # type: ignore
+
+        async def _do():
+            async with self._connect() as conn:
+                await conn.execute("BEGIN IMMEDIATE")
+                cursor = await conn.execute("""
+                    UPDATE tasks
+                        SET status = 'RUNNING',
+                            attempts = attempts + 1,
+                            updated_at = CURRENT_TIMESTAMP
+                        WHERE id = (
+                            SELECT id
+                            FROM tasks
+                            WHERE status = 'PENDING'
+                            AND run_at <= CURRENT_TIMESTAMP
+                            ORDER BY run_at ASC, created_at ASC
+                            LIMIT 1
+                        )
+                        RETURNING *;
+                    """)
+                row = await cursor.fetchone()
+                await conn.commit()
+                return Task(**row) if row else None  # type: ignore
+
+        return await self._retry(_do)
 
     async def create_activity(
         self, workflow_id: str, metadata: ActivityMetadata
@@ -700,10 +768,13 @@ class Database(DatabaseBackend[InputT, StateT]):
         )
 
         # Execute as transaction
-        async with self._connect() as conn:
-            await conn.execute(event_sql, event_params)
-            await conn.execute(task_sql, task_params)
-            await conn.commit()
+        async def _do():
+            async with self._connect() as conn:
+                await conn.execute(event_sql, event_params)
+                await conn.execute(task_sql, task_params)
+                await conn.commit()
+
+        await self._retry(_do)
 
     async def get_activity_event(
         self, workflow_id: str, activity_name: str, attempts: int
@@ -744,24 +815,38 @@ class Database(DatabaseBackend[InputT, StateT]):
         """
         timer_id = self._create_id()
 
-        await self.create_event(
-            workflow_id,
-            "TIMER_SCHEDULED",
-            {
-                "timer_id": timer_id,
-                "fire_at": fire_at.isoformat(),
-            },
-        )
-
-        await self.execute(
-            """
-                INSERT INTO tasks (
-                    id, workflow_id, kind, target, run_at, status
+        # Execute both statements in a single connection/transaction
+        async def _do():
+            async with self._connect() as conn:
+                # Create timer event
+                await conn.execute(
+                    """
+                    INSERT INTO events (workflow_id, type, payload)
+                    VALUES (?, 'TIMER_SCHEDULED', ?)
+                    """,
+                    (
+                        workflow_id,
+                        json.dumps({
+                            "timer_id": timer_id,
+                            "fire_at": fire_at.isoformat(),
+                        }),
+                    ),
                 )
-                VALUES (?, ?, 'TIMER', '__timer__', ?, 'PENDING')
-            """,
-            (timer_id, workflow_id, fire_at),
-        )
+
+                # Create timer task
+                await conn.execute(
+                    """
+                    INSERT INTO tasks (
+                        id, workflow_id, kind, target, run_at, status
+                    )
+                    VALUES (?, ?, 'TIMER', '__timer__', ?, 'PENDING')
+                    """,
+                    (timer_id, workflow_id, fire_at),
+                )
+
+                await conn.commit()
+
+        await self._retry(_do)
 
     async def release_task(self, task_id: str) -> None:
         """
@@ -789,35 +874,50 @@ class Database(DatabaseBackend[InputT, StateT]):
 
         id = self._create_id()
 
-        workflow = await self.get_workflow_info(workflow_id)
-
-        # Execute both statements in a single connection/transaction
-        async with self._connect() as conn:
-            # 1. Complete old driver
-            await conn.execute(
-                """
-                UPDATE tasks
-                SET status = 'COMPLETED',
-                    updated_at = CURRENT_TIMESTAMP
-                WHERE workflow_id = ?
-                AND kind = 'STEP'
-                AND status = 'RUNNING'
-                """,
-                (workflow_id,),
-            )
-
-            # 2. Enqueue new driver
-            await conn.execute(
-                """
-                INSERT INTO tasks (
-                    id, workflow_id, kind, target, status, run_at
+        # Execute all statements in a single connection/transaction
+        async def _do():
+            async with self._connect() as conn:
+                # Get workflow name inline
+                cursor = await conn.execute(
+                    """
+                    SELECT name FROM workflows WHERE id = ?
+                    """,
+                    (workflow_id,),
                 )
-                VALUES (?, ?, 'STEP', ?, 'PENDING', CURRENT_TIMESTAMP)
-                """,
-                (id, workflow_id, workflow["name"]),
-            )
+                row = await cursor.fetchone()
+                if not row:
+                    raise WorkflowNotFoundError(
+                        f"Workflow with ID {workflow_id} not found."
+                    )
+                workflow_name = row["name"]
 
-            await conn.commit()
+                # 1. Complete old driver
+                await conn.execute(
+                    """
+                    UPDATE tasks
+                    SET status = 'COMPLETED',
+                        updated_at = CURRENT_TIMESTAMP
+                    WHERE workflow_id = ?
+                    AND kind = 'STEP'
+                    AND status = 'RUNNING'
+                    """,
+                    (workflow_id,),
+                )
+
+                # 2. Enqueue new driver
+                await conn.execute(
+                    """
+                    INSERT INTO tasks (
+                        id, workflow_id, kind, target, status, run_at
+                    )
+                    VALUES (?, ?, 'STEP', ?, 'PENDING', CURRENT_TIMESTAMP)
+                    """,
+                    (id, workflow_id, workflow_name),
+                )
+
+                await conn.commit()
+
+        await self._retry(_do)
 
     async def complete_running_step(self, workflow_id: str):
         await self.execute(
