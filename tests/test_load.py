@@ -244,7 +244,7 @@ async def test_concurrent_workflow_creation(test_db):
             assert info["status"] == "RUNNING"
 
     print(
-        f"\n✓ Created {metrics.workflows_created} workflows in {metrics.total_duration:.2f}s"
+        f"\nCreated {metrics.workflows_created} workflows in {metrics.total_duration:.2f}s"
     )
 
 
