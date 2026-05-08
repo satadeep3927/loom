@@ -15,7 +15,7 @@ from fastapi.responses import HTMLResponse
 from fastapi.staticfiles import StaticFiles
 
 from ..database import Database
-from .api import events, graphs, logs, stats, tasks, workflows
+from .api import events, graphs, logs, progress, stats, tasks, workflows
 
 
 @asynccontextmanager
@@ -128,6 +128,7 @@ app.include_router(events.router, prefix="/api/events", tags=["Events"])
 app.include_router(logs.router, prefix="/api/logs", tags=["Logs"])
 app.include_router(stats.router, prefix="/api/stats", tags=["Statistics"])
 app.include_router(graphs.router, prefix="/api/graphs", tags=["Graphs"])
+app.include_router(progress.router, prefix="/api/progress", tags=["Progress"])
 
 # Mount static files for React UI (must be after API routes)
 dist_dir = Path(__file__).parent / "dist"

@@ -12,6 +12,7 @@ class CompiledWorkflow(Generic[InputT, StateT]):
     version: str
     module: str
     steps: List[Step]
+    agent: str
 
     def __init__(
         self,
@@ -20,14 +21,16 @@ class CompiledWorkflow(Generic[InputT, StateT]):
         version: str,
         module: str,
         steps: List[Step],
+        agent: str = "",
     ):
         self.name = name
         self.description = description
         self.version = version
         self.module = module
         self.steps = steps
+        self.agent = agent
 
-    async def start(self, input: InputT):
+    async def start(self, input: InputT, owner: str | None = None):
         workflow: WorkflowInput = {
             "name": self.name,
             "description": self.description,
@@ -35,6 +38,9 @@ class CompiledWorkflow(Generic[InputT, StateT]):
             "status": "RUNNING",
             "module": self.module,
             "steps": self.steps,
+            "owner": owner or "",
+            "agent": self.agent,
+            "total_steps": len(self.steps),
         }
         async with Database[InputT, StateT]() as db:
             workflow_id = await db.create_workflow(workflow, input)

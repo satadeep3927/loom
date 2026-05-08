@@ -172,6 +172,11 @@ class DatabaseBackend(ABC, Generic[InputT, StateT]):
         """Create a log entry for a workflow."""
         pass
 
+    @abstractmethod
+    async def get_progress(self, owner: str) -> list[dict]:
+        """Get progress for all active workflows belonging to an owner."""
+        pass
+
     # === Context Manager Methods ===
 
     async def __aenter__(self) -> "DatabaseBackend[InputT, StateT]":

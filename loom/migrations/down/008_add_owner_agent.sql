@@ -1,0 +1,3 @@
+-- Reverse: remove owner, agent, and total_steps columns
+-- SQLite < 3.35.0 doesn't support DROP COLUMN; recreate table if needed.
+-- For safety, this is a no-op. Restore from backup if downgrade is required.

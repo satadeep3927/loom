@@ -82,18 +82,56 @@ class Database(DatabaseBackend[InputT, StateT]):
         """Initialize the database by creating directories and running migrations.
 
         Creates the data directory if it doesn't exist and applies all upgrade
-        migrations to set up the database schema.
+        migrations to set up the database schema. For existing databases, runs
+        any pending migrations (e.g., adding new columns).
         """
         # Ensure data directory exists
         if not os.path.exists(DATA_ROOT):
             os.makedirs(DATA_ROOT, exist_ok=True)
 
-        # Create and migrate database if it doesn't exist
-        if not os.path.exists(DATABASE):
+        # Create and migrate database if it doesn't exist or is empty
+        if not os.path.exists(DATABASE) or os.path.getsize(DATABASE) == 0:
             async with aiosqlite.connect(DATABASE) as conn:
                 for migration in self.upgrade_migrations:
                     await conn.executescript(migration["sql"])
                 await conn.commit()
+        else:
+            await self._run_pending_migrations()
+
+    async def _run_pending_migrations(self) -> None:
+        """Run incremental migrations on existing databases.
+
+        Checks for missing columns and applies ALTER TABLE statements
+        for any that haven't been applied yet.
+        """
+        async with aiosqlite.connect(DATABASE) as conn:
+            conn.row_factory = aiosqlite.Row
+
+            # Check if workflows table exists at all
+            cursor = await conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name='workflows'"
+            )
+            if not await cursor.fetchone():
+                # Tables don't exist yet — run full migrations
+                for migration in self.upgrade_migrations:
+                    await conn.executescript(migration["sql"])
+                await conn.commit()
+                return
+
+            cursor = await conn.execute("PRAGMA table_info(workflows)")
+            existing_columns = {row["name"] for row in await cursor.fetchall()}
+
+            pending_columns = {
+                "owner": "ALTER TABLE workflows ADD COLUMN owner TEXT DEFAULT NULL",
+                "agent": "ALTER TABLE workflows ADD COLUMN agent TEXT DEFAULT NULL",
+                "total_steps": "ALTER TABLE workflows ADD COLUMN total_steps INTEGER DEFAULT 0",
+            }
+
+            for col_name, alter_sql in pending_columns.items():
+                if col_name not in existing_columns:
+                    await conn.execute(alter_sql)
+
+            await conn.commit()
 
     async def query(self, sql: str, params: tuple = ()) -> Iterable[aiosqlite.Row]:
         """Execute a SELECT query and return all results.
@@ -201,6 +239,9 @@ class Database(DatabaseBackend[InputT, StateT]):
                     "version": row["version"],
                     "module": row["module"],
                     "input": row["input"],
+                    "owner": row["owner"] if "owner" in row.keys() else "",
+                    "agent": row["agent"] if "agent" in row.keys() else "",
+                    "total_steps": row["total_steps"] if "total_steps" in row.keys() else 0,
                     "created_at": row["created_at"],
                     "updated_at": row["updated_at"],
                 }
@@ -296,8 +337,8 @@ class Database(DatabaseBackend[InputT, StateT]):
 
         # Create workflow record
         workflow_sql = """
-            INSERT INTO workflows (id, name, description, version, status, module, input)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO workflows (id, name, description, version, status, module, input, owner, agent, total_steps)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """
         workflow_params = (
             workflow_id,
@@ -307,6 +348,9 @@ class Database(DatabaseBackend[InputT, StateT]):
             workflow["status"],
             workflow["module"],
             json.dumps(input),
+            workflow.get("owner", ""),
+            workflow.get("agent", ""),
+            workflow.get("total_steps", 0),
         )
 
         # Add workflow started event
@@ -960,6 +1004,75 @@ class Database(DatabaseBackend[InputT, StateT]):
             """,
             (workflow_id, level, message),
         )
+
+    async def get_progress(self, owner: str) -> list[dict]:
+        """Get progress for all active workflows belonging to an owner.
+
+        Queries all non-terminal workflows for the given owner and computes
+        step-level progress from STEP_START events.
+
+        Args:
+            owner: Owner identifier to filter workflows by
+
+        Returns:
+            List of progress dictionaries with agent, message, and step info
+        """
+        workflows = await self.query(
+            """
+            SELECT id, name, status, agent, total_steps
+            FROM workflows
+            WHERE owner = ? AND status IN ('RUNNING', 'PENDING')
+            ORDER BY created_at ASC
+            """,
+            (owner,),
+        )
+
+        results = []
+        for wf in workflows:
+            step_count_row = await self.fetchone(
+                """
+                SELECT COUNT(*) as count FROM events
+                WHERE workflow_id = ? AND type = 'STEP_START'
+                """,
+                (wf["id"],),
+            )
+            current_step = step_count_row["count"] if step_count_row else 0
+
+            latest_step = await self.fetchone(
+                """
+                SELECT payload FROM events
+                WHERE workflow_id = ? AND type = 'STEP_START'
+                ORDER BY id DESC LIMIT 1
+                """,
+                (wf["id"],),
+            )
+
+            agent = wf["agent"] or ""
+            step_desc = ""
+            if latest_step:
+                payload = json.loads(latest_step["payload"])
+                step_desc = payload.get("step_description", "")
+
+            if agent and step_desc:
+                message = f"{agent} is {step_desc}"
+            elif step_desc:
+                message = step_desc
+            elif current_step > 0:
+                message = f"Running step {current_step} of {wf['total_steps'] or '?'}"
+            else:
+                message = "Starting..."
+
+            results.append({
+                "workflow_id": wf["id"],
+                "workflow_name": wf["name"],
+                "agent": agent,
+                "message": message,
+                "current_step": current_step,
+                "total_steps": wf["total_steps"] or 0,
+                "status": wf["status"],
+            })
+
+        return results
 
     # === Context Manager Methods ===
 

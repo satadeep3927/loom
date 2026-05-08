@@ -580,6 +580,111 @@ The engine catches this exception to save progress and pause execution. If your 
       await ctx.state.set("value", 123)  # Persisted
   ```
 
+## AI-Native Progress Tracking
+
+Loom supports real-time progress tracking with agent attribution, making it easy to show users what AI agents are working on across multiple simultaneous workflows.
+
+### Defining Agent Personas
+
+Use the `agent` parameter on `@workflow` to give workflows a named persona:
+
+```python
+@loom.workflow(name="QuizAssessment", agent="Robin")
+class QuizWorkflow(loom.Workflow[QuizInput, QuizState]):
+    @loom.step(name="generate_quiz", description="generating your quiz")
+    async def generate_quiz(self, ctx):
+        ...
+
+    @loom.step(name="grade_quiz", description="grading your answers")
+    async def grade_quiz(self, ctx):
+        ...
+```
+
+### Starting Workflows with an Owner
+
+Pass an `owner` when starting a workflow to associate it with a specific user:
+
+```python
+handle = await QuizWorkflow.start(
+    {"lesson_id": "math_101"},
+    owner="user_abc"
+)
+```
+
+### Querying Progress
+
+Get structured progress for all of a user's active workflows in a single call:
+
+```python
+progress = await loom.get_progress(owner="user_abc")
+
+for wf in progress["workflows"]:
+    print(f"{wf['agent']}: {wf['message']}")
+    # Output: "Robin: Robin is generating your quiz"
+    #          step 1 of 2, status: RUNNING
+```
+
+**Response structure:**
+
+```python
+{
+    "owner": "user_abc",
+    "workflows": [
+        {
+            "workflow_id": "abc123",
+            "workflow_name": "QuizAssessment",
+            "agent": "Robin",
+            "message": "Robin is generating your quiz",
+            "current_step": 1,
+            "total_steps": 2,
+            "status": "RUNNING"
+        }
+    ]
+}
+```
+
+### Live Progress Streaming
+
+Use `stream_progress` to get real-time updates via an async generator:
+
+```python
+async for update in loom.stream_progress(owner="user_abc"):
+    for wf in update:
+        print(f"{wf['agent']}: {wf['message']}")
+```
+
+This yields a new list whenever any workflow's progress changes.
+
+### SSE Endpoint (Web Dashboard)
+
+The web dashboard provides a Server-Sent Events endpoint for browser-based progress:
+
+```
+GET /api/progress/stream?owner=user_abc
+```
+
+```javascript
+const es = new EventSource('/api/progress/stream?owner=user_abc');
+es.onmessage = (e) => {
+    const progress = JSON.parse(e.data);
+    progress.forEach(wf => console.log(wf.message));
+};
+```
+
+A REST snapshot is also available:
+
+```
+GET /api/progress/user_abc
+```
+
+### How It Works
+
+- `agent` is set at workflow definition time via `@workflow(agent="...")`
+- `owner` is set at start time via `Workflow.start(input, owner="...")`
+- Progress is derived from existing `STEP_START` events — no additional tables
+- Step descriptions come from `@step(description="...")`
+- Only `RUNNING` and `PENDING` workflows are included in progress results
+
 ## CLI Commands
 
 ```bash

@@ -36,7 +36,7 @@ class Workflow(Generic[InputT, StateT]):
     """
 
     @classmethod
-    async def start(cls, input: InputT):
+    async def start(cls, input: InputT, owner: str | None = None):
         """
         Start a new workflow instance with the given input.
 
@@ -45,11 +45,12 @@ class Workflow(Generic[InputT, StateT]):
 
         Args:
             input (InputT): The immutable input data for the workflow
+            owner (str | None): Optional owner identifier for progress tracking.
 
         Returns:
             The Workflow Handle.
         """
-        return await cls.compile().start(input)
+        return await cls.compile().start(input, owner=owner)
 
     @classmethod
     def compile(cls) -> CompiledWorkflow[InputT, StateT]:
@@ -89,6 +90,7 @@ class Workflow(Generic[InputT, StateT]):
         description = self._get_workflow_description()
         version = self._get_workflow_version()
         module = self._get_workflow_module()
+        agent = self._get_workflow_agent()
 
         # Discover and validate workflow steps
         steps = self._discover_workflow_steps()
@@ -102,6 +104,7 @@ class Workflow(Generic[InputT, StateT]):
             version=version,
             module=module,
             steps=steps,
+            agent=agent,
         )
 
     def _get_workflow_name(self) -> str:
@@ -128,6 +131,10 @@ class Workflow(Generic[InputT, StateT]):
     def _get_workflow_module(self) -> str:
         """Get the workflow module path."""
         return getattr(self, "_workflow_module", self.__class__.__module__)
+
+    def _get_workflow_agent(self) -> str:
+        """Get the workflow agent name from metadata."""
+        return getattr(self, "_workflow_agent", "")
 
     def _discover_workflow_steps(self) -> List[Step]:
         """
