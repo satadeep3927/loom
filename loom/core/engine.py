@@ -127,6 +127,7 @@ class Engine(Generic[InputT, StateT]):
                             "STEP_START",
                             {
                                 "step_name": step["name"],
+                                "step_description": step["description"],
                                 "step_fn": step["fn"],
                                 "started_at": datetime.now(timezone.utc).isoformat(),
                             },

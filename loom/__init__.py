@@ -32,6 +32,7 @@ from loom.core.workflow import Workflow
 from loom.database import Database
 from loom.decorators.activity import activity
 from loom.decorators.workflow import step, workflow
+from loom.progress import get_progress, stream_progress
 from loom.schemas.state import Input, State
 
 __version__ = "0.1.0"
@@ -49,6 +50,8 @@ __all__ = [
     # Functions
     "start_worker",
     "run_once",
+    "get_progress",
+    "stream_progress",
     # Version
     "__version__",
     # Schemas

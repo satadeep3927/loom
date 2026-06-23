@@ -15,3 +15,6 @@ class WorkflowInput(TypedDict):
     status: str
     module: str
     steps: list[Step]
+    owner: str
+    agent: str
+    total_steps: int

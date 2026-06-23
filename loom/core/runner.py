@@ -32,6 +32,8 @@ async def run_once() -> bool:
             elif task["kind"] == "TIMER":
                 now = datetime.datetime.now(datetime.timezone.utc)
                 run_at = datetime.datetime.fromisoformat(task["run_at"])
+                if run_at.tzinfo is None:
+                    run_at = run_at.replace(tzinfo=datetime.timezone.utc)
                 if now < run_at:
                     await db.release_task(task["id"])
                     return True

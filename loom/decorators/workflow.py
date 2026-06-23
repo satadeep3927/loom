@@ -5,6 +5,7 @@ def workflow(
     name: str | None = None,
     description: str | None = None,
     version: str = "1.0.0",
+    agent: str | None = None,
 ):
     """
     Decorator to define a workflow class.
@@ -13,6 +14,8 @@ def workflow(
         name (str | None): The name of the workflow. Defaults to the class name if None.
         description (str | None): A brief description of the workflow. Defaults to an empty string if None.
         version (str): The version of the workflow. Defaults to "1.0.0".
+        agent (str | None): The name of the AI agent or persona executing this workflow.
+            Used for progress tracking (e.g., "Robin"). Defaults to empty string.
     """
 
     def decorator(cls: ClsT) -> ClsT:
@@ -21,6 +24,7 @@ def workflow(
         setattr(cls, "_workflow_module", getattr(cls, "__module__"))
         setattr(cls, "_workflow_description", description or "")
         setattr(cls, "_workflow_version", version)
+        setattr(cls, "_workflow_agent", agent or "")
         return cls
 
     return decorator
